@@ -672,6 +672,38 @@
             overflow: hidden;
         }
 
+        /* 拖拽调整大小的分割线 */
+        .resizer {
+            width: 12px;
+            cursor: col-resize;
+            background: rgba(0, 0, 0, 0.03);
+            border-radius: 6px;
+            margin: 0 -6px;
+            z-index: 10;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.2s;
+        }
+        .resizer:hover, .resizer.dragging {
+            background: rgba(255, 149, 0, 0.2);
+        }
+        .resizer::after {
+            content: "⋮";
+            color: rgba(0, 0, 0, 0.2);
+            font-size: 16px;
+            font-weight: bold;
+        }
+        .dark-mode .resizer {
+            background: rgba(255, 255, 255, 0.05);
+        }
+        .dark-mode .resizer:hover, .dark-mode .resizer.dragging {
+            background: rgba(255, 149, 0, 0.3);
+        }
+        .dark-mode .resizer::after {
+            color: rgba(255, 255, 255, 0.2);
+        }
+
         /* 代码面板 */
         .code-panel {
             background: var(--bg-code);
@@ -2358,12 +2390,17 @@
                 flex-direction: column;
             }
             
+            .resizer {
+                display: none;
+            }
+            
             .panel {
                 min-width: unset;
                 max-width: unset;
             }
             
             .code-panel {
+                width: auto !important;
                 height: 35vh;
                 min-height: 200px;
             }
@@ -2654,6 +2691,9 @@
                 <div class="code-placeholder" id="codePlaceholder">在此粘贴您的 HTML 代码...</div>
             </div>
         </div>
+
+        <!-- 分割线 -->
+        <div class="resizer" id="resizer" title="拖拽调整宽度"></div>
 
         <!-- 预览区 -->
         <div class="panel preview-panel">
@@ -3036,6 +3076,7 @@
             initModeToggleSlider();
             initDeviceToggleSlider();
             initShadowControls();
+            initResizer();
             
             // 窗口大小改变时更新滑动指示器位置
             window.addEventListener('resize', () => {
@@ -3172,6 +3213,67 @@
                         showToast('已取消选中');
                     }
                 }
+            });
+        }
+
+        // 初始化拖拽调整大小
+        function initResizer() {
+            const resizer = document.getElementById('resizer');
+            const codePanel = document.querySelector('.code-panel');
+            const workspace = document.getElementById('workspace');
+            
+            if (!resizer || !codePanel || !workspace) return;
+            
+            let isDragging = false;
+            let startX, startWidth;
+
+            resizer.addEventListener('mousedown', function(e) {
+                isDragging = true;
+                startX = e.clientX;
+                startWidth = codePanel.getBoundingClientRect().width;
+                resizer.classList.add('dragging');
+                document.body.style.cursor = 'col-resize';
+                document.body.style.userSelect = 'none';
+                
+                // 防止 iframe 吞噬鼠标事件
+                const iframe = document.getElementById('previewFrame');
+                if (iframe) iframe.style.pointerEvents = 'none';
+            });
+
+            document.addEventListener('mousemove', function(e) {
+                if (!isDragging) return;
+                
+                const dx = e.clientX - startX;
+                let newWidth = startWidth + dx;
+                
+                // 限制最小和最大宽度
+                const minWidth = 200;
+                const maxWidth = workspace.getBoundingClientRect().width - 300; // 给预览区留点空间
+                
+                if (newWidth < minWidth) newWidth = minWidth;
+                if (newWidth > maxWidth) newWidth = maxWidth;
+                
+                codePanel.style.flex = 'none';
+                codePanel.style.width = newWidth + 'px';
+            });
+
+            document.addEventListener('mouseup', function(e) {
+                if (isDragging) {
+                    isDragging = false;
+                    resizer.classList.remove('dragging');
+                    document.body.style.cursor = '';
+                    document.body.style.userSelect = '';
+                    
+                    // 恢复 iframe 鼠标事件
+                    const iframe = document.getElementById('previewFrame');
+                    if (iframe) iframe.style.pointerEvents = '';
+                }
+            });
+            
+            // 双击恢复默认比例
+            resizer.addEventListener('dblclick', function() {
+                codePanel.style.flex = '1';
+                codePanel.style.width = '';
             });
         }
 
@@ -5939,31 +6041,114 @@
             return `viewedit-export-${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}-${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}`;
         }
 
+        /** 等待多帧刷新，避免 doc.write 后尚未布局就读取 iframe */
+        function afterPaintFrames(n) {
+            return new Promise(function(resolve) {
+                function step() {
+                    n--;
+                    if (n <= 0) resolve();
+                    else requestAnimationFrame(step);
+                }
+                requestAnimationFrame(step);
+            });
+        }
+
+        function isPreviewEmptyPlaceholder(iframeDoc) {
+            if (!iframeDoc || !iframeDoc.body) return false;
+            var t = (iframeDoc.body.textContent || '').trim();
+            return t.indexOf('在左侧输入 HTML 代码开始预览') !== -1;
+        }
+
+        function getJsPDFConstructor() {
+            if (window.jspdf && window.jspdf.jsPDF) return window.jspdf.jsPDF;
+            if (typeof window.jsPDF === 'function') return window.jsPDF;
+            return null;
+        }
+
+        let jspdfEnsurePromise = null;
+        function ensureJsPDFLoaded() {
+            if (getJsPDFConstructor()) return Promise.resolve();
+            if (jspdfEnsurePromise) return jspdfEnsurePromise;
+
+            jspdfEnsurePromise = new Promise(function(resolve, reject) {
+                var cdnSrc = 'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js';
+                var tries = 0;
+                var maxTries = 200;
+                var iv = setInterval(function() {
+                    if (getJsPDFConstructor()) {
+                        clearInterval(iv);
+                        resolve();
+                        return;
+                    }
+                    tries++;
+                    if (tries < maxTries) return;
+                    clearInterval(iv);
+                    var hasScript = false;
+                    document.querySelectorAll('script[src]').forEach(function(el) {
+                        if ((el.getAttribute('src') || '').indexOf('jspdf') !== -1) hasScript = true;
+                    });
+                    if (!hasScript) {
+                        var s = document.createElement('script');
+                        s.src = cdnSrc;
+                        s.onload = function() {
+                            if (getJsPDFConstructor()) resolve();
+                            else {
+                                jspdfEnsurePromise = null;
+                                reject(new Error('PDF 库不可用'));
+                            }
+                        };
+                        s.onerror = function() {
+                            jspdfEnsurePromise = null;
+                            reject(new Error('PDF 库加载失败，请检查网络'));
+                        };
+                        document.head.appendChild(s);
+                    } else {
+                        jspdfEnsurePromise = null;
+                        reject(new Error('PDF 库加载超时，请刷新页面后重试'));
+                    }
+                }, 50);
+            });
+            return jspdfEnsurePromise;
+        }
+
         function capturePreviewCanvas() {
-            return new Promise((resolve, reject) => {
-                try { loadHTMLFromEditor(); } catch (e) {}
+            try { loadHTMLFromEditor(); } catch (e) {}
 
-                const previewIframe = document.getElementById('previewFrame');
-                if (!previewIframe) {
-                    reject(new Error('预览区域未就绪'));
-                    return;
-                }
+            var editor = document.getElementById('codeEditor');
+            if (!editor || !editor.value.trim()) {
+                return Promise.reject(new Error('没有可导出的内容，请先粘贴或输入 HTML'));
+            }
 
-                const iframeWin = previewIframe.contentWindow;
-                const iframeDoc = previewIframe.contentDocument || iframeWin.document;
+            var previewIframe = document.getElementById('previewFrame');
+            if (!previewIframe) {
+                return Promise.reject(new Error('预览区域未就绪'));
+            }
 
-                if (!iframeDoc || !iframeDoc.body || iframeDoc.body.children.length === 0) {
-                    reject(new Error('没有可导出的内容，请先粘贴 HTML'));
-                    return;
-                }
+            return afterPaintFrames(2)
+                .then(function() { return new Promise(function(r) { setTimeout(r, 40); }); })
+                .then(function() {
+                    var iframeWin = previewIframe.contentWindow;
+                    var iframeDoc = previewIframe.contentDocument || iframeWin.document;
 
-                const h2cURL = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+                    if (!iframeDoc || !iframeDoc.body) {
+                        throw new Error('预览尚未就绪，请稍后重试');
+                    }
+                    if (isPreviewEmptyPlaceholder(iframeDoc)) {
+                        throw new Error('没有可导出的内容，请先粘贴或输入 HTML');
+                    }
 
-                const doCapture = () => {
-                    const cw = Math.max(iframeDoc.documentElement.scrollWidth || 0, iframeDoc.body.scrollWidth || 0, 300);
-                    const ch = Math.max(iframeDoc.documentElement.scrollHeight || 0, iframeDoc.body.scrollHeight || 0, 300);
+                    var body = iframeDoc.body;
+                    var hasElKids = body.children && body.children.length > 0;
+                    var bodyText = (body.textContent || '').replace(/\s+/g, '');
+                    var captureEl = body;
+                    if (!hasElKids && !bodyText && iframeDoc.documentElement) {
+                        captureEl = iframeDoc.documentElement;
+                    }
 
-                    return iframeWin.html2canvas(iframeDoc.body, {
+                    var cw = Math.max(iframeDoc.documentElement.scrollWidth || 0, body.scrollWidth || 0, 300);
+                    var ch = Math.max(iframeDoc.documentElement.scrollHeight || 0, body.scrollHeight || 0, 300);
+
+                    var h2cOpts = {
                         scale: 2,
                         useCORS: true,
                         allowTaint: true,
@@ -5980,43 +6165,55 @@
                                 el.classList.remove('viewedit-selected');
                             });
                         }
+                    };
+
+                    if (typeof window.html2canvas === 'function') {
+                        return window.html2canvas(captureEl, h2cOpts);
+                    }
+
+                    return new Promise(function(resolve, reject) {
+                        if (typeof iframeWin.html2canvas === 'function') {
+                            iframeWin.html2canvas(captureEl, h2cOpts).then(resolve).catch(reject);
+                            return;
+                        }
+                        var h2cURL = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+                        var script = iframeDoc.createElement('script');
+                        script.onload = function() {
+                            requestAnimationFrame(function() {
+                                requestAnimationFrame(function() {
+                                    if (typeof iframeWin.html2canvas === 'function') {
+                                        iframeWin.html2canvas(captureEl, h2cOpts).then(resolve).catch(reject);
+                                    } else {
+                                        reject(new Error('截图引擎未就绪，请重试'));
+                                    }
+                                });
+                            });
+                        };
+                        script.onerror = function() {
+                            reject(new Error('导出库加载失败，请检查网络连接'));
+                        };
+                        script.src = h2cURL;
+                        (iframeDoc.head || iframeDoc.documentElement).appendChild(script);
                     });
-                };
-
-                if (iframeWin.html2canvas) {
-                    doCapture().then(resolve).catch(reject);
-                    return;
-                }
-
-                var script = iframeDoc.createElement('script');
-                script.onload = function() {
-                    setTimeout(function() {
-                        doCapture().then(resolve).catch(reject);
-                    }, 150);
-                };
-                script.onerror = function() {
-                    reject(new Error('导出库加载失败，请检查网络连接'));
-                };
-                script.src = h2cURL;
-                (iframeDoc.head || iframeDoc.documentElement).appendChild(script);
-            });
+                });
         }
 
         // 下载 PDF（A4 居中）
         function downloadPDF() {
             closeDownloadMenu();
 
-            if (typeof window.jspdf === 'undefined') {
-                showToast('PDF 库正在加载，请稍后再试');
-                return;
-            }
-
             showToast('正在生成 PDF，请稍候...');
 
-            capturePreviewCanvas().then(function(canvas) {
+            ensureJsPDFLoaded().then(function() {
+                return capturePreviewCanvas();
+            }).then(function(canvas) {
                 try {
-                    const { jsPDF } = window.jspdf;
-                    const pdf = new jsPDF('p', 'mm', 'a4');
+                    var JsPDF = getJsPDFConstructor();
+                    if (!JsPDF) {
+                        showToast('PDF 库不可用，请刷新页面后重试');
+                        return;
+                    }
+                    var pdf = new JsPDF('p', 'mm', 'a4');
                     const A4W = 210, A4H = 297, M = 10;
                     const uw = A4W - 2 * M, uh = A4H - 2 * M;
 
